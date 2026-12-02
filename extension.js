@@ -5,6 +5,7 @@ import GLib from 'gi://GLib';
 import Clutter from 'gi://Clutter';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import Cogl from 'gi://Cogl';
+import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
@@ -78,30 +79,66 @@ const SquareWidget = GObject.registerClass(
     });
 
 // Captures what the cover layer draws (the cover, mid-crossfade included) into a
-// texture that ContrastTextEffect samples
+// texture that PopEffect samples
 const CoverCaptureEffect = GObject.registerClass(
     class CoverCaptureEffect extends Clutter.OffscreenEffect {});
 
-// Max visibility: for every pixel of its actor's text, looks up the cover around
-// it (a 3x3 grid a few pixels apart, so the color doesn't flicker with JPEG noise
-// and holds up at edges) and colors the pixel with the first of the cover's own
-// palette colors (see extractCoverPalette) that reaches the minimum WCAG contrast
-// ratio against all of it, the lightest and the darkest spot alike. Where none
-// does, as on a nearly single-color cover, it takes the nearest
-// color that does: the palette color that needs the least change, lightened
-// (mixed with white) or darkened (mixed with black) in linear light, which keeps
-// its hue, just until it reaches the minimum. Only without a palette does it use
-// black or white, whichever contrasts more.
-const PALETTE_MAX_COLORS = 6;
-// The minimum contrast ratio a color needs: WCAG's for normal text
-const MAX_VISIBILITY_MIN_CONTRAST = 4.5;
+// Pop: the track info and the playback buttons' icons are drawn as pop-art
+// lettering whose face is the album art itself, rising out of it as 3D letters:
+// the letters stay see-through, and a double outline, a solid, shaded body
+// stacked down and to the right beneath it, and a long shadow of the cover,
+// darkened, further out, are what show them.
+//
+// The double outline is what keeps them readable over anything: a line hugging
+// each letter, near black or near white, whichever stands out from the cover
+// inside that letter (see popInk), and a rim around it in the other, which
+// stands out from whatever the first one doesn't. Each block (the track info,
+// the icons) has one extrusion color: normally a near white, and over a washed
+// out, light cover a dark one.
+//
+// The widths of the line and of the rim around it; how deep the body goes (in
+// one-pixel steps down and to the right) and how much darker its back is than
+// its front; how far out and how soft the long shadow is, and how dark it makes
+// the cover. The icons, being small, get this share of the depth and shadow.
+const POP_LINE_PX = '1.5';
+const POP_RIM_PX = '1.5';
+const POP_DEPTH_PX = 8;
+const POP_DEPTH_SHADING = '0.5';
+const POP_SHADOW_OFFSET_PX = '10.0';
+const POP_SHADOW_BLUR_PX = '2.0';
+const POP_SHADOW_DARKEN = '0.3';
+const POP_ICON_DEPTH = 0.6;
+// The near white extrusion is this share of the way from the cover's lightest
+// color to white; the dark extrusion and the near black outline are the cover's
+// darkest color at these luminances; the near white outline is this share of
+// the way from its lightest color to white
+const POP_WHITE_MIX = 0.85;
+const POP_DARK_LUMINANCE = 0.04;
+const POP_BLACK_LUMINANCE = 0.008;
+const POP_LIGHT_OUTLINE_MIX = 0.95;
+// A block goes dark when the near white would all but vanish (under this
+// contrast) into more than this share of the cover behind it
+const POP_WASHED_OUT_CONTRAST = 1.5;
+const POP_WASHED_OUT_SHARE = 0.5;
+// The size of the luminance grid of the cover the inks are worked out from
+const COVER_GRID_PX = 256;
+// The most letters per block with their own outline colors; any more take the
+// nearest's
+const POP_MAX_LETTERS = 64;
+// Room left around the title and artist for the pop, which the margins give up
+// (the icons get theirs in stylesheet.css)
+const POP_ROOM_PX = 12;
 const CONTRAST_DECLARATIONS = `
 uniform vec4 spotline_map;
-uniform vec2 spotline_step;
 uniform float spotline_enabled;
-uniform vec4 spotline_palette[${PALETTE_MAX_COLORS}];
-uniform float spotline_palette_size;
-uniform float spotline_min_contrast;
+uniform vec2 spotline_text_step;
+uniform float spotline_depth;
+uniform vec3 spotline_extrusion;
+uniform vec3 spotline_dark_outline;
+uniform vec3 spotline_light_outline;
+uniform vec4 spotline_letters[${POP_MAX_LETTERS}];
+uniform float spotline_letter_dark[${POP_MAX_LETTERS}];
+uniform float spotline_letter_count;
 
 vec3 spotline_to_linear(vec3 rgb) {
     return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));
@@ -111,75 +148,110 @@ vec3 spotline_to_srgb(vec3 rgb) {
     return mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, rgb));
 }
 
-float spotline_luminance(vec4 color) {
-    vec3 rgb = color.a > 0.0 ? color.rgb / color.a : vec3(0.0);
-    return dot(spotline_to_linear(rgb), vec3(0.2126, 0.7152, 0.0722));
+// Whether the line around the letter whose ink box holds p, or else is nearest
+// it (an antialiased edge, a kerned stroke reaching past its box), is dark (and
+// its rim light) or light (and its rim dark)
+float spotline_dark_line_at(vec2 p) {
+    float dark = 1.0;
+    float nearest = 1.0e6;
+    for (int i = 0; i < ${POP_MAX_LETTERS}; i++) {
+        if (float(i) >= spotline_letter_count) {
+            break;
+        }
+        vec4 box = spotline_letters[i];
+        vec2 outside = max(max(box.xy - p, p - box.zw), 0.0) / spotline_text_step;
+        float gap = dot(outside, outside);
+        if (gap < nearest) {
+            nearest = gap;
+            dark = spotline_letter_dark[i];
+            if (gap == 0.0) {
+                break;
+            }
+        }
+    }
+    return dark;
+}
+
+// Premultiplied color of a layer laid over what is below it
+vec4 spotline_over(vec3 color, float alpha, vec4 below) {
+    return vec4(spotline_to_srgb(color) * alpha, alpha) + below * (1.0 - alpha);
 }`;
 const CONTRAST_CODE = `
 if (spotline_enabled > 0.5) {
     vec2 uv = spotline_map.xy + cogl_tex_coord_in[0].st * spotline_map.zw;
-    float luminance = 0.0;
-    float lightest = 0.0;
-    float darkest = 1.0;
-    for (int x = -1; x <= 1; x++) {
-        for (int y = -1; y <= 1; y++) {
-            float spot = spotline_luminance(
-                texture2D(cogl_sampler1, uv + vec2(float(x), float(y)) * spotline_step));
-            luminance += spot;
-            lightest = max(lightest, spot);
-            darkest = min(darkest, spot);
-        }
-    }
-    luminance /= 9.0;
-    // Without a palette, or where the cover around is too varied for any color to
-    // reach the minimum against all of it: black or white, blended over a narrow
-    // band around the break-even point so the switch doesn't leave a jagged edge
-    vec3 color = vec3(1.0 - smoothstep(0.15, 0.21, luminance));
+    vec2 st = cogl_tex_coord_in[0].st;
+    vec2 diagonal = vec2(1.0, 1.0) * spotline_text_step;
 
-    // The luminances that just reach the minimum contrast above the lightest spot
-    // and below the darkest; lightening a color is mixing it with white, which
-    // raises its luminance linearly, and darkening scales it down
-    float lighter = spotline_min_contrast * (lightest + 0.05) - 0.05;
-    float darker = (darkest + 0.05) / spotline_min_contrast - 0.05;
-    // A color that is bumped aims a little past the minimum, so rounding to 8 bits
-    // per channel can't leave it just short
-    float bumpedLighter = spotline_min_contrast * 1.02 * (lightest + 0.05) - 0.05;
-    float bumpedDarker = (darkest + 0.05) / (spotline_min_contrast * 1.02) - 0.05;
-    vec3 nearest = color;
-    float nearestChange = 2.0;
-    for (int i = 0; i < ${PALETTE_MAX_COLORS}; i++) {
-        if (float(i) >= spotline_palette_size) {
-            break;
-        }
-        // Each entry is a color, in linear light, and its luminance
-        vec4 candidate = spotline_palette[i];
-        if (candidate.a >= lighter || candidate.a <= darker) {
-            nearest = candidate.rgb;
-            nearestChange = 0.0;
-            break;
-        }
-        if (bumpedLighter <= 1.0) {
-            float change = (bumpedLighter - candidate.a) / max(1.0 - candidate.a, 0.0001);
-            if (change < nearestChange) {
-                nearest = mix(candidate.rgb, vec3(1.0), change);
-                nearestChange = change;
+    // The layers' shapes, from the letters' coverage: the face (left see-through),
+    // the line spread around it, the rim spread around that, the extrusion stacked
+    // a few pixels down and to the right, and the long shadow further out,
+    // softened. The line and rim also note a point of the letter they come from,
+    // for its colors.
+    float face = texture2D(cogl_sampler0, st).a;
+    float line = 0.0;
+    vec2 lineFrom = st;
+    float rim = 0.0;
+    vec2 rimFrom = st;
+    for (int ring = 1; ring <= 4; ring++) {
+        // Two rings out to the line's edge, two more out to the rim's
+        float reach = ring <= 2
+            ? ${POP_LINE_PX} * float(ring) / 2.0
+            : ${POP_LINE_PX} + ${POP_RIM_PX} * float(ring - 2) / 2.0;
+        for (int i = 0; i < 12; i++) {
+            float angle = float(i) * 0.5235988;
+            vec2 p = st + vec2(cos(angle), sin(angle)) * spotline_text_step * reach;
+            float coverage = texture2D(cogl_sampler0, p).a;
+            if (ring <= 2 && coverage > line) {
+                line = coverage;
+                lineFrom = p;
             }
-        }
-        if (bumpedDarker >= 0.0) {
-            float change = 1.0 - bumpedDarker / max(candidate.a, 0.0001);
-            if (change < nearestChange) {
-                nearest = candidate.rgb * (1.0 - change);
-                nearestChange = change;
+            if (coverage > rim) {
+                rim = coverage;
+                rimFrom = p;
             }
         }
     }
-    if (nearestChange <= 1.0) {
-        color = spotline_to_srgb(nearest);
+    // The body: the outlined letter (spread by the line and rim's width) stacked
+    // layer by layer, noting the front-most layer that covers this pixel, for
+    // its shading
+    float side = 0.0;
+    float sideLayer = 0.0;
+    float outlined = ${POP_LINE_PX} + ${POP_RIM_PX};
+    for (int i = ${POP_DEPTH_PX}; i >= 1; i--) {
+        vec2 base = st - diagonal * float(i) * spotline_depth;
+        float coverage = texture2D(cogl_sampler0, base).a;
+        for (int j = 0; j < 8; j++) {
+            float angle = float(j) * 0.7853982;
+            coverage = max(coverage, texture2D(cogl_sampler0,
+                base + vec2(cos(angle), sin(angle)) * spotline_text_step * outlined).a);
+        }
+        if (coverage > 0.0) {
+            side = max(side, coverage);
+            sideLayer = float(i);
+        }
     }
-    cogl_color_out.rgb = color * cogl_color_out.a;
+    float shading = 1.0 - ${POP_DEPTH_SHADING} * (sideLayer - 1.0) / max(float(${POP_DEPTH_PX}) - 1.0, 1.0);
+    vec2 far = st - diagonal * ${POP_SHADOW_OFFSET_PX} * spotline_depth;
+    float shadow = 0.4 * texture2D(cogl_sampler0, far).a;
+    for (int i = 0; i < 6; i++) {
+        float angle = float(i) * 1.0471976;
+        shadow += 0.1 * texture2D(cogl_sampler0,
+            far + vec2(cos(angle), sin(angle)) * spotline_text_step * ${POP_SHADOW_BLUR_PX} * spotline_depth).a;
+    }
+    vec4 cover = texture2D(cogl_sampler1, uv);
+    vec3 shadowColor = spotline_to_linear(cover.a > 0.0 ? cover.rgb / cover.a : vec3(0.0)) * ${POP_SHADOW_DARKEN};
+
+    // Laid back to front, with the face cut out so the cover shows through it,
+    // faded with the actor
+    vec4 result = vec4(0.0);
+    result = spotline_over(shadowColor, shadow, result);
+    result = spotline_over(spotline_extrusion * shading, side, result);
+    bool darkRim = spotline_dark_line_at(rimFrom) < 0.5;
+    result = spotline_over(darkRim ? spotline_dark_outline : spotline_light_outline, rim, result);
+    bool darkLine = spotline_dark_line_at(lineFrom) > 0.5;
+    result = spotline_over(darkLine ? spotline_dark_outline : spotline_light_outline, line, result);
+    cogl_color_out = result * (1.0 - face) * cogl_color_in.a;
 }`;
-// How far apart, in pixels, the cover is sampled around each text pixel
-const CONTRAST_SAMPLE_STEP_PX = 2;
 
 function toLinear(c) {
     return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
@@ -189,12 +261,26 @@ function toLinear(c) {
 // in linear light (0-1): a k-means clustering of a thumbnail, keeping clusters that cover a fair
 // share of it, ranked by share boosted by saturation so accents beat greys
 const PALETTE_SAMPLE_PX = 48;
+const PALETTE_MAX_COLORS = 6;
 const PALETTE_CLUSTERS = 8;
 const PALETTE_MIN_SHARE = 0.03;
 const PALETTE_MERGE_DISTANCE = 0.12;
+// Along with the palette, a COVER_GRID_PX square grid of the cover's luminance,
+// in linear light, row by row (see popInk)
 function extractCoverPalette(bytes) {
-    const pixbuf = GdkPixbuf.Pixbuf.new_from_stream(Gio.MemoryInputStream.new_from_bytes(bytes), null)
-        .scale_simple(PALETTE_SAMPLE_PX, PALETTE_SAMPLE_PX, GdkPixbuf.InterpType.BILINEAR);
+    const cover = GdkPixbuf.Pixbuf.new_from_stream(Gio.MemoryInputStream.new_from_bytes(bytes), null);
+    const grid = cover.scale_simple(COVER_GRID_PX, COVER_GRID_PX, GdkPixbuf.InterpType.BILINEAR);
+    const gridData = grid.read_pixel_bytes().toArray();
+    const luminance = new Float32Array(COVER_GRID_PX * COVER_GRID_PX);
+    for (let y = 0; y < COVER_GRID_PX; y++) {
+        for (let x = 0; x < COVER_GRID_PX; x++) {
+            const i = y * grid.rowstride + x * grid.n_channels;
+            luminance[y * COVER_GRID_PX + x] =
+                linearLuminance([gridData[i], gridData[i + 1], gridData[i + 2]].map(v => toLinear(v / 255)));
+        }
+    }
+
+    const pixbuf = cover.scale_simple(PALETTE_SAMPLE_PX, PALETTE_SAMPLE_PX, GdkPixbuf.InterpType.BILINEAR);
     const data = pixbuf.read_pixel_bytes().toArray();
     const points = [];
     for (let y = 0; y < pixbuf.height; y++) {
@@ -256,26 +342,126 @@ function extractCoverPalette(bytes) {
             palette.push(color);
         }
     }
-    return palette.map(color => {
-        const [r, g, b] = color.map(toLinear);
-        return [r, g, b, 0.2126 * r + 0.7152 * g + 0.0722 * b];
-    });
+    return {
+        palette: palette.map(color => {
+            const linear = color.map(toLinear);
+            return [...linear, linearLuminance(linear)];
+        }),
+        luminance,
+        size: COVER_GRID_PX
+    };
 }
 
-const ContrastTextEffect = GObject.registerClass(
-    class ContrastTextEffect extends Shell.GLSLEffect {
-        // getColors returns the cover's palette and the contrast its colors need
-        _init(coverActor, coverCapture, getColors) {
+function linearLuminance([r, g, b]) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(a, b) {
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+// A block's ink, from the cover's palette and, for each letter, its luminances
+// inside the letter (face) and behind its whole pop (around), see the Pop comment
+// above POP_LINE_PX: the extrusion color, the near black and near white outline
+// colors, in linear light, and for each letter whether its line is the dark one
+function popInk(palette, letters) {
+    const byLuminance = [...palette].sort((a, b) => a[3] - b[3]);
+    const darkest = byLuminance[0] ?? [0, 0, 0, 0];
+    const lightest = byLuminance[byLuminance.length - 1] ?? [1, 1, 1, 1];
+    const deepened = luminance =>
+        darkest.slice(0, 3).map(c => c * Math.min(1, luminance / Math.max(darkest[3], 0.0001)));
+    const lightened = share => lightest.slice(0, 3).map(c => c + (1 - c) * share);
+    const white = lightened(POP_WHITE_MIX);
+    const whiteLuminance = linearLuminance(white);
+    const behind = letters.flatMap(({around}) => around);
+    const washedOut = behind.filter(l => contrastRatio(whiteLuminance, l) < POP_WASHED_OUT_CONTRAST).length;
+    const darkOutline = deepened(POP_BLACK_LUMINANCE);
+    const lightOutline = lightened(POP_LIGHT_OUTLINE_MIX);
+    return {
+        extrusion: washedOut > POP_WASHED_OUT_SHARE * behind.length ? deepened(POP_DARK_LUMINANCE) : white,
+        darkOutline,
+        lightOutline,
+        // The line in whichever stands out more from the cover inside most of the
+        // letter, which it borders
+        darkOutlines: letters.map(({face}) => {
+            const typical = [...face].sort((a, b) => a - b)[Math.floor(face.length / 2)];
+            return contrastRatio(linearLuminance(darkOutline), typical) >=
+                contrastRatio(linearLuminance(lightOutline), typical);
+        })
+    };
+}
+
+// A point of one actor in the coordinates of another, its ancestor
+function relativePoint(from, to, x, y) {
+    const point = from.apply_relative_transform_to_point(to, new Graphene.Point3D({x, y, z: 0}));
+    return [point.x, point.y];
+}
+
+// The boxes ([x1, y1, x2, y2], in the coordinates of actor, an ancestor) of the
+// ink of a label's letters, spaces left out; none if the label isn't showing
+function letterBoxes(label, actor) {
+    const text = label.clutter_text;
+    if (!label.visible || label.opacity === 0 || !text.text) {
+        return [];
+    }
+    // Each character by the byte it starts at, which is how the layout counts
+    const characters = new Map();
+    const encoder = new TextEncoder();
+    let byte = 0;
+    for (const character of text.text) {
+        characters.set(byte, character);
+        byte += encoder.encode(character).length;
+    }
+    const [offsetX, offsetY] = text.get_layout_offsets();
+    const iter = text.get_layout().get_iter();
+    const boxes = [];
+    do {
+        const character = characters.get(iter.get_index());
+        const [ink] = iter.get_cluster_extents();
+        if (character?.trim() && ink.width > 0 && ink.height > 0) {
+            const x1 = offsetX + ink.x / Pango.SCALE, y1 = offsetY + ink.y / Pango.SCALE;
+            const [ax, ay] = relativePoint(text, actor, x1, y1);
+            const [bx, by] = relativePoint(text, actor,
+                x1 + ink.width / Pango.SCALE, y1 + ink.height / Pango.SCALE);
+            boxes.push([Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)]);
+        }
+    } while (iter.next_cluster());
+    return boxes;
+}
+
+const PopEffect = GObject.registerClass(
+    class PopEffect extends Shell.GLSLEffect {
+        // depth: the share of the full depth and shadow it gets
+        _init(coverActor, coverCapture, depth = 1) {
             super._init();
+            this._depth = depth;
             this._coverActor = coverActor;
             this._coverCapture = coverCapture;
-            this._getColors = getColors;
-            this._paletteLocation = this.get_uniform_location('spotline_palette');
-            this._paletteSizeLocation = this.get_uniform_location('spotline_palette_size');
-            this._minContrastLocation = this.get_uniform_location('spotline_min_contrast');
+            this._ink = null;
             this._mapLocation = this.get_uniform_location('spotline_map');
-            this._stepLocation = this.get_uniform_location('spotline_step');
             this._enabledLocation = this.get_uniform_location('spotline_enabled');
+            this._textStepLocation = this.get_uniform_location('spotline_text_step');
+            this._depthLocation = this.get_uniform_location('spotline_depth');
+            this._extrusionLocation = this.get_uniform_location('spotline_extrusion');
+            this._darkOutlineLocation = this.get_uniform_location('spotline_dark_outline');
+            this._lightOutlineLocation = this.get_uniform_location('spotline_light_outline');
+            this._lettersLocation = this.get_uniform_location('spotline_letters');
+            this._letterDarkLocation = this.get_uniform_location('spotline_letter_dark');
+            this._letterCountLocation = this.get_uniform_location('spotline_letter_count');
+        }
+
+        // The block's ink (see popInk) and its letters' boxes, as shares of the actor
+        // ([x1, y1, x2, y2]), or null to leave it as it is
+        setInk(ink, boxes = []) {
+            this._ink = ink;
+            this._letterBoxes = new Array(POP_MAX_LETTERS * 4).fill(0);
+            this._letterDark = new Array(POP_MAX_LETTERS).fill(1);
+            boxes.slice(0, POP_MAX_LETTERS).forEach((box, i) => {
+                box.forEach((v, j) => (this._letterBoxes[i * 4 + j] = v));
+                this._letterDark[i] = ink?.darkOutlines[i] ? 1 : 0;
+            });
+            this._letterCount = Math.min(boxes.length, POP_MAX_LETTERS);
+            this.queue_repaint();
         }
 
         vfunc_build_pipeline() {
@@ -286,17 +472,21 @@ const ContrastTextEffect = GObject.registerClass(
             const pipeline = this.get_pipeline();
             if (pipeline) {
                 const coverTexture = this._coverActor.visible ? this._coverCapture.get_texture() : null;
-                // The shader always reads layer 1, so without a cover it gets the text
-                // itself and is switched off (the menu behind is then plain and dark)
+                // The shader always reads layer 1, so without a cover (or an ink) it
+                // gets the text itself and is switched off (the menu behind is then
+                // plain and dark)
                 pipeline.set_layer_texture(1, coverTexture ?? this.get_texture());
                 pipeline.set_layer_combine(1, 'RGBA = REPLACE(PREVIOUS)');
-                this.set_uniform_float(this._enabledLocation, 1, [coverTexture ? 1 : 0]);
-                const {palette, minContrast} = this._getColors();
-                const paletteValues = new Array(PALETTE_MAX_COLORS * 4).fill(0);
-                palette.flat().forEach((v, i) => (paletteValues[i] = v));
-                this.set_uniform_float(this._paletteLocation, 4, paletteValues);
-                this.set_uniform_float(this._paletteSizeLocation, 1, [palette.length]);
-                this.set_uniform_float(this._minContrastLocation, 1, [minContrast]);
+                this.set_uniform_float(this._enabledLocation, 1, [coverTexture && this._ink ? 1 : 0]);
+                if (this._ink) {
+                    this.set_uniform_float(this._depthLocation, 1, [this._depth]);
+                    this.set_uniform_float(this._extrusionLocation, 3, this._ink.extrusion);
+                    this.set_uniform_float(this._darkOutlineLocation, 3, this._ink.darkOutline);
+                    this.set_uniform_float(this._lightOutlineLocation, 3, this._ink.lightOutline);
+                    this.set_uniform_float(this._lettersLocation, 4, this._letterBoxes);
+                    this.set_uniform_float(this._letterDarkLocation, 1, this._letterDark);
+                    this.set_uniform_float(this._letterCountLocation, 1, [this._letterCount]);
+                }
 
                 // Where this actor sits on the cover, both in stage pixels; their
                 // paint areas match their allocations, as both clip to them
@@ -307,8 +497,9 @@ const ContrastTextEffect = GObject.registerClass(
                 if (cw > 0 && ch > 0) {
                     this.set_uniform_float(this._mapLocation, 4,
                         [(ax - cx) / cw, (ay - cy) / ch, aw / cw, ah / ch]);
-                    this.set_uniform_float(this._stepLocation, 2,
-                        [CONTRAST_SAMPLE_STEP_PX / cw, CONTRAST_SAMPLE_STEP_PX / ch]);
+                }
+                if (aw > 0 && ah > 0) {
+                    this.set_uniform_float(this._textStepLocation, 2, [1 / aw, 1 / ah]);
                 }
             }
             super.vfunc_paint_target(node, paintContext);
@@ -603,20 +794,26 @@ const MusicLyricsIndicator = GObject.registerClass(
                 y_align: Clutter.ActorAlign.END
             });
 
-            // Max visibility style: no shades, the track info, buttons and upcoming
-            // lyric pick a color per pixel against the cover instead
+            // Pop style: no shades; the text and icons pop out of the cover instead
             this._coverCapture = new CoverCaptureEffect();
             this._coverLayer.add_effect(this._coverCapture);
-            this._coverPalette = [];
-            this._minContrast = MAX_VISIBILITY_MIN_CONTRAST;
-            const getColors = () => ({palette: this._coverPalette, minContrast: this._minContrast});
-            this._contrastEffects = [0, 1, 2].map(() =>
-                new ContrastTextEffect(this._coverLayer, this._coverCapture, getColors));
-            this._artLyricsBox.add_effect(this._contrastEffects[2]);
+            this._coverColors = null;
+            this._popEffects = [];
+            // Each block that pops, with its labels (whose letters each get their own
+            // colors), or none if it is a single shape (an icon)
+            this._popBlocks = [];
+            // Blocks in the same group (the three icons) share their colors too
+            const addPop = (actor, labels = () => null, group = actor, depth = 1) => {
+                const effect = new PopEffect(this._coverLayer, this._coverCapture, depth);
+                actor.add_effect(effect);
+                this._popEffects.push(effect);
+                this._popBlocks.push({actor, effect, labels, group, depth});
+                actor.connect('notify::allocation', () => this._queuePopLetters());
+            };
             const trackTextBox = this._trackTextBox = newVerticalBox({x_expand: true});
             // Clipped, so the shader's view of where it sits on the cover is exact
             trackTextBox.clip_to_allocation = true;
-            trackTextBox.add_effect(this._contrastEffects[0]);
+            addPop(trackTextBox, () => [this._trackTitleLabel, this._trackArtistLabel]);
             this._trackTitleLabel = new St.Label({style_class: 'spotline-track-title'});
             this._trackArtistLabel = new St.Label({style_class: 'spotline-track-artist'});
             for (const label of [this._trackTitleLabel, this._trackArtistLabel]) {
@@ -625,6 +822,7 @@ const MusicLyricsIndicator = GObject.registerClass(
                 label.clutter_text.line_wrap = true;
                 label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
                 trackTextBox.add_child(label);
+                label.clutter_text.connect('notify::text', () => this._queuePopLetters());
             }
             content.add_child(trackTextBox);
             this._setTrackInfo('No track playing');
@@ -636,15 +834,20 @@ const MusicLyricsIndicator = GObject.registerClass(
             });
 
             const makeControlButton = (iconName, action) => {
+                const icon = new St.Icon({
+                    icon_name: iconName,
+                    icon_size: 20,
+                    // Clipped, like the track info, for the pop
+                    clip_to_allocation: true
+                });
+                // Only the icon pops, so the button's backdrop stays as it is
+                addPop(icon, undefined, 'buttons', POP_ICON_DEPTH);
                 const button = new St.Button({
                     style_class: 'spotline-control',
                     reactive: true,
                     can_focus: true,
                     track_hover: true,
-                    child: new St.Icon({
-                        icon_name: iconName,
-                        icon_size: 20
-                    })
+                    child: icon
                 });
                 button.connect('clicked', () => this._controlPlayback(action));
                 return button;
@@ -660,8 +863,6 @@ const MusicLyricsIndicator = GObject.registerClass(
             controlsBox.add_child(prevButton);
             controlsBox.add_child(playPauseButton);
             controlsBox.add_child(nextButton);
-            controlsBox.clip_to_allocation = true;
-            controlsBox.add_effect(this._contrastEffects[1]);
             content.add_child(controlsBox);
 
             card.add_child(content);
@@ -679,48 +880,141 @@ const MusicLyricsIndicator = GObject.registerClass(
                     return GLib.SOURCE_REMOVE;
                 });
             });
+
+            card.connect('notify::allocation', () => this._queuePopLetters());
+            // The shell can destroy the card without going through destroy() below
+            // (at shutdown), and work queued then would find its actors gone
+            card.connect('destroy', () => {
+                this._isDestroyed = true;
+                if (this._popLettersLaterId) {
+                    global.compositor.get_laters().remove(this._popLettersLaterId);
+                    this._popLettersLaterId = null;
+                }
+            });
             this._syncTrackInfoStyle();
         }
 
-        // Shade: a dark backing behind the track info and buttons. Max visibility:
-        // no shades, and every pixel of them takes a cover color, or black or white,
-        // that stands out against the cover beneath (see ContrastTextEffect).
-        _syncTrackInfoStyle() {
-            const maxVisibility = this._maxVisibility =
-                this._settings.get_string('track-info-style') === 'max-visibility';
-            this._bottomShades.visible = !maxVisibility;
-            for (const effect of [this._coverCapture, ...this._contrastEffects]) {
-                effect.enabled = maxVisibility;
+        _queuePopLetters() {
+            if (this._isDestroyed) {
+                return;
             }
-            for (const widget of [this._cardContent, this._artLyricsBox]) {
-                if (maxVisibility) {
-                    widget.add_style_class_name('spotline-max-visibility');
-                } else {
-                    widget.remove_style_class_name('spotline-max-visibility');
+            this._popLettersLaterId ??= global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
+                this._popLettersLaterId = null;
+                this._syncPopLetters();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+
+        // Gives each popping block (or group of them) its ink, from the cover behind
+        // its letters (see popInk)
+        _syncPopLetters() {
+            const colors = this._popStyle ? this._coverColors : null;
+            // Sizes from allocations, as width and height report natural sizes while
+            // a layout is pending
+            const cardWidth = this._card.allocation.get_width();
+            const cardHeight = this._card.allocation.get_height();
+            // The cover fills the card, cropped to fit like background-size: cover
+            const coverSide = Math.max(cardWidth, cardHeight);
+            const toGrid = (from, x, y) => {
+                const [cx, cy] = relativePoint(from, this._card, x, y);
+                return [(cx - (cardWidth - coverSide) / 2) / coverSide * COVER_GRID_PX,
+                    (cy - (cardHeight - coverSide) / 2) / coverSide * COVER_GRID_PX];
+            };
+            // The cover's luminances behind a box, widened by the given margins
+            const behind = (actor, [x1, y1, x2, y2], before, after) => {
+                const [gx1, gy1] = toGrid(actor, x1 - before, y1 - before);
+                const [gx2, gy2] = toGrid(actor, x2 + after, y2 + after);
+                const left = Math.min(COVER_GRID_PX - 1, Math.max(0, Math.floor(gx1)));
+                const top = Math.min(COVER_GRID_PX - 1, Math.max(0, Math.floor(gy1)));
+                const right = Math.min(COVER_GRID_PX, Math.max(left + 1, Math.ceil(gx2)));
+                const bottom = Math.min(COVER_GRID_PX, Math.max(top + 1, Math.ceil(gy2)));
+                const cells = [];
+                for (let y = top; y < bottom; y++) {
+                    for (let x = left; x < right; x++) {
+                        cells.push(colors.luminance[y * COVER_GRID_PX + x]);
+                    }
                 }
+                return cells;
+            };
+
+            const groups = new Map();
+            for (const block of this._popBlocks) {
+                groups.set(block.group, [...groups.get(block.group) ?? [], block]);
+            }
+            for (const blocks of groups.values()) {
+                // Each block's letters, as shares of it, with the cover behind them
+                const letters = blocks.map(({actor, labels, depth}) => {
+                    const width = actor.allocation.get_width(), height = actor.allocation.get_height();
+                    if (!colors || coverSide <= 0 || width <= 0 || height <= 0) {
+                        return [];
+                    }
+                    const shown = labels();
+                    const boxes = shown
+                        ? shown.flatMap(label => letterBoxes(label, actor)).slice(0, POP_MAX_LETTERS)
+                        : [[0, 0, width, height]];
+                    // Inside the letter, and its whole pop: the outline all round, the
+                    // extrusion down and to the right
+                    const outline = Number(POP_LINE_PX) + Number(POP_RIM_PX);
+                    return boxes.map(box => ({
+                        box: [box[0] / width, box[1] / height, box[2] / width, box[3] / height],
+                        face: behind(actor, box, 0, 0),
+                        around: behind(actor, box, outline, outline + POP_DEPTH_PX * depth)
+                    }));
+                });
+                const all = letters.flat();
+                const ink = all.length > 0 ? popInk(colors.palette, all) : null;
+                let next = 0;
+                blocks.forEach(({effect}, i) => {
+                    const own = letters[i].length;
+                    effect.setInk(ink && {...ink, darkOutlines: ink.darkOutlines.slice(next, next + own)},
+                        letters[i].map(({box}) => box));
+                    next += own;
+                });
+            }
+        }
+
+        // Shade: a dark backing behind the track info and buttons. Pop: no shades;
+        // the text and icons show the cover itself, outlined so they pop out (see
+        // PopEffect).
+        _syncTrackInfoStyle() {
+            const pop = this._popStyle = this._settings.get_string('track-info-style') === 'pop';
+            this._bottomShades.visible = !pop;
+            for (const effect of [this._coverCapture, ...this._popEffects]) {
+                effect.enabled = pop;
+            }
+            if (pop) {
+                this._cardContent.add_style_class_name('spotline-pop');
+            } else {
+                this._cardContent.remove_style_class_name('spotline-pop');
             }
             this._syncArtLyricsVisible();
+            this._scaleCardText(this._card.allocation.get_width(), true);
+            this._queuePopLetters();
         }
 
         // Scales the track title, artist and the padding and spacing around them with
         // the card's width; the playback buttons and upcoming lyric keep their size
-        _scaleCardText(width) {
+        _scaleCardText(width, force = false) {
             const scale = Math.max(1, width / CARD_BASE_WIDTH_PX);
             const percent = Math.round(scale * 100);
-            if (percent === this._cardTextPercent) {
+            if (percent === this._cardTextPercent && !force) {
                 return;
             }
             this._cardTextPercent = percent;
             const base = percent === 100;
-            const px = v => `${Math.round(v * scale)}px`;
+            const px = v => Math.round(v * scale);
+            // The pop needs room around the title and artist, which the margins around
+            // them give up, so nothing moves
+            const room = this._popStyle ? POP_ROOM_PX : 0;
 
             // Title and artist inherit the box's font, so a percentage scales them from
             // the theme's size
-            this._trackTextBox.style = base ? null : `font-size: ${percent}%;`;
+            this._trackTextBox.style = `font-size: ${percent}%; padding: ${room}px;`;
             // Padding and spacing mirror stylesheet.css. The margins grow with the card and
             // the gap above the buttons a bit more, so the larger title doesn't crowd them.
-            this._cardContent.style = base ? null
-                : `padding: ${px(14)} ${px(18)} ${px(16)}; spacing: ${px(16)};`;
+            const spacing = base ? 12 : px(16);
+            this._cardContent.style = `padding: ${px(14) - room}px ${px(18) - room}px ${px(16)}px; ` +
+                `spacing: ${spacing - room}px;`;
         }
 
         _controlPlayback(action) {
@@ -1192,10 +1486,10 @@ const MusicLyricsIndicator = GObject.registerClass(
             }
             back.widget.style = `background-image: url("${back.file.get_uri()}");`;
             try {
-                back.palette = extractCoverPalette(bytes);
+                back.colors = extractCoverPalette(bytes);
             } catch (e) {
                 logError(e, 'Failed to read the album art colors');
-                back.palette = [];
+                back.colors = null;
             }
 
             // A file St never loaded has no monitor, so the signal may never come
@@ -1238,10 +1532,8 @@ const MusicLyricsIndicator = GObject.registerClass(
             }
 
             // The text takes the new cover's colors as it starts fading in
-            this._coverPalette = back.palette ?? [];
-            for (const effect of this._contrastEffects) {
-                effect.queue_repaint();
-            }
+            this._coverColors = back.colors ?? null;
+            this._queuePopLetters();
 
             this._albumArtReady = true;
             this._syncAlbumArt();
@@ -1308,10 +1600,8 @@ const MusicLyricsIndicator = GObject.registerClass(
 
         // The upcoming lyric only shows on top of the cover
         _syncArtLyricsVisible() {
-            const visible = this._artLyricsActive && this._albumArtExpanded;
-            this._artLyricsBox.visible = visible;
-            // The invert style needs no shade behind it
-            this._artLyricsShade.visible = visible && !this._maxVisibility;
+            this._artLyricsBox.visible = this._artLyricsShade.visible =
+                this._artLyricsActive && this._albumArtExpanded;
         }
 
         _clearLyrics() {
@@ -1899,10 +2189,12 @@ const MusicLyricsIndicator = GObject.registerClass(
 
         destroy() {
             this._isDestroyed = true;
-            if (this._shadeLaterId) {
-                global.compositor.get_laters().remove(this._shadeLaterId);
-                this._shadeLaterId = null;
+            for (const id of [this._shadeLaterId, this._popLettersLaterId]) {
+                if (id) {
+                    global.compositor.get_laters().remove(id);
+                }
             }
+            this._shadeLaterId = this._popLettersLaterId = null;
 
             if (this._offsetSignalId) {
                 this._settings.disconnect(this._offsetSignalId);

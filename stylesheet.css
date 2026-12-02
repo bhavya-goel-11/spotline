@@ -77,6 +77,16 @@
     background-color: rgba(255, 255, 255, 0.32);
 }
 
+/* Pop style: room around each icon for its pop (see PopEffect), which the
+   button's padding gives up, so the buttons keep their size */
+.spotline-pop .spotline-control {
+    padding: 0 14px;
+}
+
+.spotline-pop .spotline-control StIcon {
+    padding: 8px;
+}
+
 /* Explicit colors, as the non-interactive track item is otherwise dimmed */
 .spotline-track-title {
     font-weight: bold;
@@ -91,12 +101,26 @@
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
 }
 
-/* Max visibility style: no shadow, and opaque, as ContrastTextEffect recolors
-   every pixel against the cover; white is the fallback without one */
-.spotline-max-visibility .spotline-track-title,
-.spotline-max-visibility .spotline-track-artist {
+/* Pop style: no shadow, and opaque, as PopEffect draws the pop-art lettering
+   from these letters' shapes; white is the fallback without a cover */
+.spotline-pop .spotline-track-title,
+.spotline-pop .spotline-track-artist {
     color: #ffffff;
     text-shadow: none;
+}
+
+/* Pop style: heavy, large letters, so their see-through faces show plenty of the
+   cover, spaced a little so neighboring rims don't run together */
+.spotline-pop .spotline-track-title {
+    font-weight: 800;
+    font-size: 1.35em;
+    letter-spacing: 2px;
+}
+
+.spotline-pop .spotline-track-artist {
+    font-weight: 800;
+    font-size: 1.15em;
+    letter-spacing: 1.5px;
 }
 
 /* Upcoming lyric line at the top of the album art */
@@ -117,10 +141,4 @@
     font-weight: 500;
     color: rgba(255, 255, 255, 0.78);
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-}
-
-/* Max visibility style: see the track title */
-.spotline-max-visibility .spotline-art-lyric {
-    color: #ffffff;
-    text-shadow: none;
 }
